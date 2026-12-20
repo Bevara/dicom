@@ -1,0 +1,112 @@
+# dicom
+This filter reads DICOM images (.dcm) and outputs their first frame: native
+and RLE pixels decoded, JPEG, JPEG-LS and JPEG 2000 ones passed to their
+decoder. Grey frames leave as 16-bit grey, for the greywin filter to window.
+
+## What it does, and what it leaves to other filters
+
+The filter reads the file - the file meta information, the data set in any
+of the four uncompressed transfer syntaxes (implicit VR little endian,
+explicit VR little and big endian, deflated), sequences of undefined length
+included - and the attributes of the Image Pixel module. Then:
+
+| Transfer syntax | Frame | Goes to |
+|---|---|---|
+| uncompressed, RLE Lossless | decoded here | the output, or `greywin` |
+| JPEG baseline, extended (12 bits), lossless | the codestream | `libjpegxt` |
+| JPEG-LS lossless, near-lossless | the codestream | `libcharls` |
+| JPEG 2000, HTJ2K | the codestream | `openjpeg` |
+
+Colour leaves as 8-bit RGB: planar frames are interleaved, YBR_FULL and
+YBR_FULL_422 are converted, PALETTE COLOR goes through its tables. Grey
+(MONOCHROME1, MONOCHROME2) leaves as 16-bit grey with the stored values as
+they are, and with what a display needs as pid properties: `BitsStored`,
+`PixelSigned`, `RescaleSlope`, `RescaleIntercept`, the first `WindowCenter`
+and `WindowWidth`, `VOILUTFunction`, `GreyInverted`. The `greywin` filter
+turns that into RGB; the session inserts it by itself. A compressed grey
+frame carries the same properties, and its 16-bit grey pixel format asks the
+decoder for all its bits.
+
+A page therefore names the modules the file needs, for instance
+`with="dicom_1;greywin_1;openjpeg_1"`. `libcharls_1` loads only with the
+full solver, so JPEG-LS files need `using="mm_solver_<version>"`; the others
+work with both solvers.
+
+GPAC has no 16-bit grey pixel format and no JPEG-LS codec identifier: this
+filter, `greywin` and the three decoders share them by value,
+`GF_4CC('G','R','1','6')` and `GF_4CC('j','l','s',' ')`.
+
+## Limits
+
+- **The first frame only.** A multi-frame file (a cine loop, a series in an
+  enhanced object) shows its first frame, with a warning.
+- Compressed PALETTE COLOR frames are refused.
+- Frames larger than 512 MB once decoded are refused (the module has a
+  32-bit address space).
+- A damaged JPEG-LS frame stops `libcharls` instead of being refused: CharLS
+  reports errors by throwing, and that module has no C++ runtime to catch
+  them.
+
+## Verification
+
+Eighteen files from `test_signals/tools/gen_dicom_samples.py`, one per
+transfer syntax and photometric interpretation (the project's test card,
+written by pydicom, converted and compressed by DCMTK 3.7.1 and OpenJPEG; no
+patient data):
+
+| Checked | Against | Result |
+|---|---|---|
+| native and RLE pixels, 10 files | pydicom 3.0.2 | identical |
+| the displayed pictures, 15 files | DCMTK `dcm2img` (`+Wi 1`, or `+Wm` without a window) | identical pixel for pixel, except JPEG baseline (within 3/255) and 12-bit extended (within 1/255): two inverse DCTs |
+| lossless JPEG, JPEG-LS and JPEG 2000 | the uncompressed file | identical |
+| JPEG 2000, HTJ2K (DCMTK's free edition does not decode them) | Pillow (OpenJPEG) | identical |
+
+The YBR_FULL conversion and the window's rounding, which the standard leaves
+open, follow DCMTK's arithmetic, so that the two give the same pixels. The
+reader was also run, built natively with AddressSanitizer and
+UndefinedBehaviorSanitizer, on 7,200 damaged copies of these files (bytes
+changed, files truncated, lengths blown up): no fault.
+
+## Requirements
+
+[CMake](https://cmake.org/) is used as a build system. To install it, follow
+[Debian build instructions](developing_in_debian.md).
+
+[Emscripten SDK](https://emscripten.org/) is required for building
+WebAssembly artifacts. To install it, follow the
+[Download and Install](https://emscripten.org/docs/getting_started/downloads.html)
+guide:
+
+```bash
+cd $OPT
+
+# Get the emsdk repo.
+git clone https://github.com/emscripten-core/emsdk.git
+
+# Enter that directory.
+cd emsdk
+
+# Download and install the latest SDK tools.
+./emsdk install latest
+
+# Make the "latest" SDK "active" for the current user. (writes ~/.emscripten file)
+./emsdk activate latest
+```
+
+## Building the accessor
+
+```bash
+# Setup EMSDK and other environment variables. In practice EMSDK is set to be
+# $OPT/emsdk.
+source $OPT/emsdk/emsdk_env.sh
+
+# Assuming you are in the root level of the cloned repo :
+emcmake cmake .
+emmake make
+```
+
+Once built, you can use and distribute dicom_1.wasm with your universal tags.
+
+## Documentation
+
+For more details, please visit our documentation at https://bevara.com/documentation/develop/.
