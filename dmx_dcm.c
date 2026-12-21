@@ -13,11 +13,16 @@
  *  grey frame carries the same properties, and asks its decoder for 16-bit
  *  grey by declaring that pixel format.
  *
- *  The file layout is read in dcm_parse.c, which sees nothing of GPAC.
+ *  The attributes of the file - patient, study, device - go to the page as a
+ *  JSON text, the property "Metadata" of the output pid.
+ *
+ *  The file layout is read in dcm_parse.c, and turned into JSON in
+ *  dcm_json.c, which see nothing of GPAC.
  */
 
 #include <gpac/filters.h>
 #include <gpac/constants.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "dcm_parse.h"
@@ -91,6 +96,7 @@ static GF_Err dcmdmx_process(GF_Filter *filter)
 	u8 *output;
 	u32 size, out_size, codec_id = GF_CODECID_RAW, pixfmt, stride;
 	DCMImage im;
+	char *metadata;
 	int res, grey;
 
 	if (ctx->done)
@@ -162,6 +168,13 @@ static GF_Err dcmdmx_process(GF_Filter *filter)
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NB_FRAMES, &PROP_UINT(1));
 	if (grey)
 		set_grey_properties(ctx->opid, &im);
+	/* for the page: the attributes of the file, see meta_json.h */
+	metadata = dcm_metadata(&im);
+	if (metadata)
+	{
+		gf_filter_pid_set_property_str(ctx->opid, "Metadata", &PROP_STRING(metadata));
+		free(metadata);
+	}
 
 	out_size = (codec_id == GF_CODECID_RAW) ? stride * im.rows : (u32)im.frame_size;
 	dst = gf_filter_pck_new_alloc(ctx->opid, out_size, &output);

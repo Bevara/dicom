@@ -7,6 +7,7 @@
  */
 
 #include "dcm_parse.h"
+#include "dcm_reader.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,29 +17,12 @@
 
 /* ---- reading the data set ---- */
 
-typedef struct
-{
-	const unsigned char *data;
-	size_t size, pos;
-	int explicit_vr, big_endian;
-} Reader;
-
-typedef struct
-{
-	unsigned int group, element;
-	char vr[3];
-	unsigned int length;   /* 0xFFFFFFFF: undefined */
-	size_t value;          /* where the value starts */
-} Element;
-
-#define UNDEFINED 0xFFFFFFFFu
-
-static unsigned int u16_at(const unsigned char *p, int big)
+unsigned int dcm_u16(const unsigned char *p, int big)
 {
 	return big ? ((unsigned int)p[0] << 8 | p[1]) : ((unsigned int)p[1] << 8 | p[0]);
 }
 
-static unsigned int u32_at(const unsigned char *p, int big)
+unsigned int dcm_u32(const unsigned char *p, int big)
 {
 	return big ? ((unsigned int)p[0] << 24 | (unsigned int)p[1] << 16 | (unsigned int)p[2] << 8 | p[3])
 	           : ((unsigned int)p[3] << 24 | (unsigned int)p[2] << 16 | (unsigned int)p[1] << 8 | p[0]);
@@ -57,18 +41,18 @@ static int long_vr(const char *vr)
 
 /* Reads the header of the next element. Items and delimiters (group FFFE)
  * never carry a VR, whatever the transfer syntax. */
-static int next_element(Reader *r, Element *e)
+int dcm_next_element(DCMReader *r, DCMElement *e)
 {
 	const unsigned char *p;
 	if (r->pos + 8 > r->size)
 		return 0;
 	p = r->data + r->pos;
-	e->group = u16_at(p, r->big_endian);
-	e->element = u16_at(p + 2, r->big_endian);
+	e->group = dcm_u16(p, r->big_endian);
+	e->element = dcm_u16(p + 2, r->big_endian);
 	e->vr[0] = e->vr[1] = e->vr[2] = 0;
 	if (e->group == 0xFFFE || !r->explicit_vr)
 	{
-		e->length = u32_at(p + 4, r->big_endian);
+		e->length = dcm_u32(p + 4, r->big_endian);
 		r->pos += 8;
 	}
 	else
@@ -79,17 +63,17 @@ static int next_element(Reader *r, Element *e)
 		{
 			if (r->pos + 12 > r->size)
 				return 0;
-			e->length = u32_at(p + 8, r->big_endian);
+			e->length = dcm_u32(p + 8, r->big_endian);
 			r->pos += 12;
 		}
 		else
 		{
-			e->length = u16_at(p + 6, r->big_endian);
+			e->length = dcm_u16(p + 6, r->big_endian);
 			r->pos += 8;
 		}
 	}
 	e->value = r->pos;
-	if (e->length != UNDEFINED && e->length > r->size - r->pos)
+	if (e->length != DCM_UNDEFINED && e->length > r->size - r->pos)
 		return 0;
 	return 1;
 }
@@ -97,18 +81,18 @@ static int next_element(Reader *r, Element *e)
 /* Skips a value of undefined length: a sequence of items, each of defined
  * length or made of elements up to an item delimiter, closed by a sequence
  * delimiter. The elements of an item may themselves be sequences. */
-static int skip_undefined(Reader *r, int depth)
+int dcm_skip_undefined(DCMReader *r, int depth)
 {
-	Element e;
+	DCMElement e;
 	if (depth > 32)
 		return 0;
-	while (next_element(r, &e))
+	while (dcm_next_element(r, &e))
 	{
 		if (e.group == 0xFFFE && e.element == 0xE0DD)  /* sequence delimiter */
 			return 1;
 		if (e.group == 0xFFFE && e.element == 0xE000)  /* item */
 		{
-			if (e.length != UNDEFINED)
+			if (e.length != DCM_UNDEFINED)
 			{
 				r->pos += e.length;
 				continue;
@@ -116,14 +100,14 @@ static int skip_undefined(Reader *r, int depth)
 			/* the elements of the item, up to its delimiter */
 			for (;;)
 			{
-				Element f;
-				if (!next_element(r, &f))
+				DCMElement f;
+				if (!dcm_next_element(r, &f))
 					return 0;
 				if (f.group == 0xFFFE && f.element == 0xE00D)
 					break;
-				if (f.length == UNDEFINED)
+				if (f.length == DCM_UNDEFINED)
 				{
-					if (!skip_undefined(r, depth + 1))
+					if (!dcm_skip_undefined(r, depth + 1))
 						return 0;
 				}
 				else
@@ -175,14 +159,14 @@ static int first_number(const unsigned char *src, unsigned int len, double *out)
 	return end != buf;
 }
 
-static unsigned int us_value(const Reader *r, const Element *e)
+static unsigned int us_value(const DCMReader *r, const DCMElement *e)
 {
-	return e->length >= 2 ? u16_at(r->data + e->value, r->big_endian) : 0;
+	return e->length >= 2 ? dcm_u16(r->data + e->value, r->big_endian) : 0;
 }
 
 /* ---- transfer syntaxes ---- */
 
-static int set_coding(DCMImage *im, Reader *r, int *deflated)
+static int set_coding(DCMImage *im, DCMReader *r, int *deflated)
 {
 	const char *ts = im->transfer_syntax;
 	*deflated = 0;
@@ -219,7 +203,7 @@ static int set_coding(DCMImage *im, Reader *r, int *deflated)
 
 /* The data set of the deflated transfer syntax is a raw deflate stream
  * (RFC 1951, no zlib header) that starts after the file meta information. */
-static int inflate_rest(DCMImage *im, Reader *r)
+static int inflate_rest(DCMImage *im, DCMReader *r)
 {
 	z_stream z;
 	size_t cap = (r->size - r->pos) * 4 + 4096, len = 0;
@@ -280,33 +264,33 @@ static int inflate_rest(DCMImage *im, Reader *r)
  * them; otherwise those before the second offset of the table or, without
  * a table, up to the end of image marker that closes JPEG, JPEG-LS and
  * JPEG 2000 codestreams alike. RLE frames are always a single fragment. */
-static int first_frame(DCMImage *im, Reader *r)
+static int first_frame(DCMImage *im, DCMReader *r)
 {
-	Element e;
+	DCMElement e;
 	size_t start, total = 0, limit = (size_t)-1;
 	unsigned char *joined;
 	unsigned int bot_entries = 0;
 	size_t bot_pos = 0;
 
 	/* the Basic Offset Table */
-	if (!next_element(r, &e) || e.group != 0xFFFE || e.element != 0xE000 || e.length == UNDEFINED)
+	if (!dcm_next_element(r, &e) || e.group != 0xFFFE || e.element != 0xE000 || e.length == DCM_UNDEFINED)
 		return DCM_ERR_FORMAT;
 	bot_pos = e.value;
 	bot_entries = e.length / 4;
 	r->pos += e.length;
 	start = r->pos;
 	if (im->frames > 1 && bot_entries > 1)
-		limit = u32_at(r->data + bot_pos + 4, 0);
+		limit = dcm_u32(r->data + bot_pos + 4, 0);
 
 	joined = (unsigned char *)malloc(r->size - r->pos);
 	if (!joined)
 		return DCM_ERR_MEMORY;
-	while (next_element(r, &e))
+	while (dcm_next_element(r, &e))
 	{
 		size_t offset = e.value - 8 - start;
 		if (e.group == 0xFFFE && e.element == 0xE0DD)
 			break;
-		if (e.group != 0xFFFE || e.element != 0xE000 || e.length == UNDEFINED)
+		if (e.group != 0xFFFE || e.element != 0xE000 || e.length == DCM_UNDEFINED)
 		{
 			free(joined);
 			return DCM_ERR_FORMAT;
@@ -343,8 +327,8 @@ static int first_frame(DCMImage *im, Reader *r)
 
 int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 {
-	Reader r;
-	Element e;
+	DCMReader r;
+	DCMElement e;
 	int res, deflated = 0, have_ts = 0;
 
 	memset(im, 0, sizeof(*im));
@@ -364,9 +348,9 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 	{
 		r.pos = 132;
 		/* the file meta information: group 0002, explicit VR little endian */
-		while (r.pos + 8 <= size && u16_at(data + r.pos, 0) == 0x0002)
+		while (r.pos + 8 <= size && dcm_u16(data + r.pos, 0) == 0x0002)
 		{
-			if (!next_element(&r, &e) || e.length == UNDEFINED)
+			if (!dcm_next_element(&r, &e) || e.length == DCM_UNDEFINED)
 			{
 				snprintf(im->message, sizeof(im->message), "broken file meta information");
 				return DCM_ERR_FORMAT;
@@ -394,7 +378,7 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 		r.pos = 0;
 		if (data[4] >= 'A' && data[4] <= 'Z' && data[5] >= 'A' && data[5] <= 'Z')
 			strcpy(im->transfer_syntax, "1.2.840.10008.1.2.1");
-		if (u16_at(data, 0) > 0x7FE0 || u16_at(data, 0) == 0)
+		if (dcm_u16(data, 0) > 0x7FE0 || dcm_u16(data, 0) == 0)
 			return DCM_ERR_FORMAT;
 	}
 
@@ -408,12 +392,16 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 			return res;
 	}
 
-	while (next_element(&r, &e))
+	im->dataset = r.data + r.pos;
+	im->dataset_size = r.size - r.pos;
+	im->explicit_vr = r.explicit_vr;
+
+	while (dcm_next_element(&r, &e))
 	{
 		const unsigned char *v = r.data + e.value;
 		if (e.group == 0x7FE0 && e.element == 0x0010)
 		{
-			if (e.length == UNDEFINED)
+			if (e.length == DCM_UNDEFINED)
 			{
 				if (im->coding == DCM_NATIVE)
 					return DCM_ERR_FORMAT;
@@ -434,9 +422,9 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 			}
 			break;
 		}
-		if (e.length == UNDEFINED)
+		if (e.length == DCM_UNDEFINED)
 		{
-			if (!skip_undefined(&r, 0))
+			if (!dcm_skip_undefined(&r, 0))
 				return DCM_ERR_FORMAT;
 			continue;
 		}
@@ -464,11 +452,11 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 				if (e.length >= 6)
 				{
 					int c = (int)e.element - 0x1101;
-					unsigned int n = u16_at(v, r.big_endian);
+					unsigned int n = dcm_u16(v, r.big_endian);
 					im->lut_entries[c] = n ? n : 65536;
 					/* the first mapped value is US or SS, as the pixels are */
-					im->lut_first[c] = (int)u16_at(v + 2, r.big_endian);
-					im->lut_bits[c] = u16_at(v + 4, r.big_endian);
+					im->lut_first[c] = (int)dcm_u16(v + 2, r.big_endian);
+					im->lut_bits[c] = dcm_u16(v + 4, r.big_endian);
 				}
 				break;
 			case 0x1201: case 0x1202: case 0x1203:
@@ -567,7 +555,7 @@ static unsigned char *rle_frame(const DCMImage *im)
 
 	if (im->frame_size < 64)
 		return NULL;
-	segments = u32_at(f, 0);
+	segments = dcm_u32(f, 0);
 	if (segments != im->samples * bytes || segments > 15)
 		return NULL;
 	out = (unsigned char *)calloc(pixels, (size_t)im->samples * bytes);
@@ -575,8 +563,8 @@ static unsigned char *rle_frame(const DCMImage *im)
 		return NULL;
 	for (s = 0; s < segments; s++)
 	{
-		size_t pos = u32_at(f + 4 + 4 * s, 0);
-		size_t end = (s + 1 < segments) ? u32_at(f + 8 + 4 * s, 0) : im->frame_size;
+		size_t pos = dcm_u32(f + 4 + 4 * s, 0);
+		size_t end = (s + 1 < segments) ? dcm_u32(f + 8 + 4 * s, 0) : im->frame_size;
 		unsigned int sample = s / bytes, byte = bytes - 1 - (s % bytes);  /* little-endian place */
 		size_t n = 0;
 		if (end > im->frame_size || pos > end)
@@ -615,7 +603,7 @@ static size_t native_index(const DCMImage *im, int planar, size_t i, unsigned in
 
 static unsigned int native_value(const unsigned char *frame, size_t index, unsigned int bytes, int big)
 {
-	return bytes == 1 ? frame[index] : u16_at(frame + index * 2, big);
+	return bytes == 1 ? frame[index] : dcm_u16(frame + index * 2, big);
 }
 
 /* the native frame, or the decoded RLE one, and how to read it */
@@ -691,7 +679,7 @@ static int palette(const DCMImage *im, const unsigned char *frame, int big, unsi
 				k = (long)im->lut_entries[c] - 1;
 			if (im->lut_bits[c] > 8)
 			{
-				e = u16_at(im->lut_data[c] + 2 * k, big);
+				e = dcm_u16(im->lut_data[c] + 2 * k, big);
 				e >>= im->lut_bits[c] - 8;
 			}
 			else

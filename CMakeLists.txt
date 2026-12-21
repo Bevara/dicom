@@ -8,6 +8,7 @@ add_definitions(-fpic)
 SET(DICOM_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/dmx_dcm.c
         ${CMAKE_CURRENT_SOURCE_DIR}/dcm_parse.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/dcm_json.c
 )
 
 # No third-party archive: the DICOM file layout is read in dcm_parse.c,

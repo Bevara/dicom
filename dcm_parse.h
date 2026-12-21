@@ -53,6 +53,11 @@ typedef struct
 	const unsigned char *frame;
 	size_t frame_size;
 
+	/* the data set, once inflated: what follows the file meta information */
+	const unsigned char *dataset;
+	size_t dataset_size;
+	int explicit_vr;
+
 	/* what the reader allocated: an inflated data set, joined fragments */
 	unsigned char *owned[2];
 	char message[128];
@@ -71,6 +76,12 @@ int dcm_grey16(const DCMImage *image, unsigned short *out);
 /* Colour frames (RGB, YBR_FULL, YBR_FULL_422, PALETTE COLOR), native or RLE:
  * rows * columns * 3 bytes of 8-bit RGB. */
 int dcm_rgb8(const DCMImage *image, unsigned char *out);
+
+/* What the file says of itself, as a JSON text to free(): the attributes of
+ * the data set in the DICOM JSON model (PS3.18, F.2), and the few that every
+ * kind of file has in common. NULL if there is no memory for it. Reads the
+ * data set again from its start: the image must not have been freed. */
+char *dcm_metadata(const DCMImage *image);
 
 /* 1 for a frame that leaves as grey (and then goes to a windowing filter),
  * 0 for one that leaves as RGB */

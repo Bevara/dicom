@@ -36,6 +36,53 @@ GPAC has no 16-bit grey pixel format and no JPEG-LS codec identifier: this
 filter, `greywin` and the three decoders share them by value,
 `GF_4CC('G','R','1','6')` and `GF_4CC('j','l','s',' ')`.
 
+## Metadata
+
+The attributes of the file go to the page with the frame: the output pid
+carries a string property, `Metadata`, a JSON object that `metadata()` of the
+universal tags returns (solvers mm_solver_minimal_1.0.4 and mm_solver_1.0.11
+onwards; older ones ignore the property):
+
+```json
+{ "common": { "date": "2026-01-02T09:30:15.250000+01:00", "make": "...",
+              "model": "...", "width": 64, "height": 48, "contents": 1 },
+  "dicom":  { "00100010": { "vr": "PN", "Value": [{ "Alphabetic": "Dupré^Zoé" }] }, ... },
+  "blobs":  [ { "name": "dicom/00283010/0/00283006", "size": 2048 } ] }
+```
+
+- `dicom` is the DICOM JSON model of PS3.18 Annex F, for the whole data set
+  but the file meta information (group 0002), group lengths and the pixel
+  data. Private elements are given under their tag, as the model has it.
+- Binary values (OB, OW, OF, OD, OL, OV, UN) and numeric values over 1 KB
+  are not given: `blobs` lists them, by tag path and size.
+- `common` has what the file says without interpretation: the date of the
+  acquisition (else of the content, else of the study), with its time zone
+  only if the file gives one, the make and model of the device, the size of
+  a frame and the number of frames. DICOM has no title or author, so
+  `common` has none.
+- Text in ASCII, ISO 8859-1 (`ISO_IR 100`) or UTF-8 (`ISO_IR 192`) is
+  converted here. Any other character set - the other ISO 8859 parts,
+  ISO 2022 with escape sequences (Japanese, Korean, Chinese), GB18030, GBK -
+  leaves as `{"vr", "raw", "charset"}`, one character per byte, and the tag
+  converts it with the browser's decoders: the module carries no conversion
+  tables. A page that calls the solver directly gets these raw values.
+- An element of undefined VR in implicit VR files is given the VR of the
+  dictionary (5,086 elements, PS3.6 as pydicom 3.0.2 has it,
+  `tools/gen_dict.py`); an unknown one, private ones included, goes to
+  `blobs` as UN.
+
+Checked against pydicom 3.0.2 (`Dataset.to_json_dict()`) on the eighteen
+files below and on ten written for it by
+`test_signals/tools/gen_dicom_metadata_samples.py` (invented people and
+devices, in UTF-8, Latin-1, Cyrillic, Japanese with and without
+half-width katakana, Korean, GB18030, implicit VR, big endian, several
+frames): the same elements and values, the only difference being that an
+empty value in a list is `null` here, as PS3.18 says, where pydicom writes
+`""`. The texts in the other character sets are checked through the tag
+(`test-player/metadata.js`). The JSON writer was also run natively with
+AddressSanitizer and UndefinedBehaviorSanitizer on 700 damaged copies: no
+fault, and valid JSON whenever the file was accepted.
+
 ## Limits
 
 - **The first frame only.** A multi-frame file (a cine loop, a series in an
