@@ -1,5 +1,5 @@
 /*
- *  DICOM reader: the attributes of an image and its first frame, as stored.
+ *  DICOM reader: the attributes of an image and one of its frames, as stored.
  *  It sees neither GPAC nor any codec, and builds natively too: the GPAC
  *  filter (dmx_dcm.c) hands compressed frames to the decoder of their
  *  transfer syntax, and only reads native and RLE pixels itself.
@@ -49,7 +49,13 @@ typedef struct
 	const unsigned char *lut_data[3];
 	size_t lut_size[3];
 
-	/* the first frame: native pixels, or the codestream of a compressed one */
+	/* Which frame was read, from 1; 0 if the one asked for is not there. The
+	 * file may hold fewer frames than Number of Frames says: present is how
+	 * many can be read. */
+	unsigned int item, present;
+	double frame_time;         /* of one frame, in milliseconds; 0 if not given */
+
+	/* that frame: native pixels, or the codestream of a compressed one */
 	const unsigned char *frame;
 	size_t frame_size;
 
@@ -63,8 +69,10 @@ typedef struct
 	char message[128];
 } DCMImage;
 
-/* Returns 0, or one of the codes below. dcm_free is to be called either way. */
-int dcm_parse(const unsigned char *data, size_t size, DCMImage *image);
+/* item: the frame to read, from 1; 0 for the one shown by default, the first.
+ * Returns 0, or one of the codes below. dcm_free is to be called either way.
+ * With DCM_ERR_ITEM, everything but the frame is known. */
+int dcm_parse(const unsigned char *data, size_t size, unsigned int item, DCMImage *image);
 void dcm_free(DCMImage *image);
 
 /* Grey frames (one sample per pixel, MONOCHROME1 or MONOCHROME2), native or
@@ -91,6 +99,7 @@ int dcm_is_grey(const DCMImage *image);
 #define DCM_ERR_MEMORY      -1
 #define DCM_ERR_FORMAT      -2   /* not DICOM, or a broken data set */
 #define DCM_ERR_UNSUPPORTED -3   /* a transfer syntax, photometric interpretation or size it does not handle */
+#define DCM_ERR_ITEM        -4   /* the file does not hold the frame asked for */
 
 #ifdef __cplusplus
 }

@@ -1,5 +1,5 @@
 # dicom
-This filter reads DICOM images (.dcm) and outputs their first frame: native
+This filter reads DICOM images (.dcm) and outputs one of their frames, the first by default: native
 and RLE pixels decoded, JPEG, JPEG-LS and JPEG 2000 ones passed to their
 decoder. Grey frames leave as 16-bit grey, for the greywin filter to window.
 
@@ -83,10 +83,33 @@ empty value in a list is `null` here, as PS3.18 says, where pydicom writes
 AddressSanitizer and UndefinedBehaviorSanitizer on 700 damaged copies: no
 fault, and valid JSON whenever the file was accepted.
 
+## Contents, and choosing one
+
+The contents of a file are its frames, as many as it says or, if it is cut
+short, as many as it has, with Frame Time as their duration. A frame of
+encapsulated data is found by the Extended Offset Table, then by the Basic
+Offset Table, when they point at fragments; else it is the fragment of its
+rank when there are as many fragments as frames (always for RLE), or the next
+one after an end-of-image marker.
+
+Checked against pydicom 3.0.2 on 1067 frames, native, RLE, JPEG and JPEG 2000,
+in one or several fragments, with and without tables: the same bytes, but for
+8-bit YBR_FULL_422, whose colours are at most 2 levels apart.
+
+The filter tells it to the page in the member `contents` of the JSON text it
+sets as `Metadata` (`meta_json.h`): `contents()` of the universal tags returns
+it as a list, and `item="3"` or `select(3)` chooses. Items are counted from 1.
+The argument of the filter is `item`; without it, or with 0, the output is
+what it always was. One that the file does not have gives no picture, and
+`"item": 0` in the text. It takes the full
+solver 1.0.14 and the universal tags 1.0.13, or later ones.
+
 ## Limits
 
-- **The first frame only.** A multi-frame file (a cine loop, a series in an
-  enhanced object) shows its first frame, with a warning.
+- **One frame at a time.** A multi-frame file (a cine loop, a series in an
+  enhanced object) shows its first frame, or the one chosen (above); it does
+  not play. The window of the file is that of all its frames: those an enhanced
+  object gives frame by frame are not read.
 - Compressed PALETTE COLOR frames are refused.
 - Frames larger than 512 MB once decoded are refused (the module has a
   32-bit address space).

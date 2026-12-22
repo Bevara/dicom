@@ -10,6 +10,27 @@ add_compile_definitions(GPAC_HAVE_CONFIG_H GF_CONFIG_H GPAC_CONFIG_EMSCRIPTEN GP
 
 set(FILTERS_JSON_DESC "")
 
+# The member "arguments" of the manifest says what a page may set on the
+# filters of the module. It travels in the module itself, as the custom section
+# "bevara.arguments": the solver's loader reads it there, and passes nothing
+# else on. A module without the member has no such section.
+function(embed_arguments TARGET MANIFEST)
+        if(CMAKE_VERSION VERSION_LESS 3.19)
+                message(FATAL_ERROR "CMake 3.19 is needed to read ${MANIFEST}")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MANIFEST})
+        file(READ ${MANIFEST} DESC)
+        string(JSON ARGUMENTS ERROR_VARIABLE NONE GET "${DESC}" arguments)
+        if(NONE)
+                return()
+        endif()
+        set(OUT ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_arguments)
+        file(CONFIGURE OUTPUT ${OUT}.json CONTENT "${ARGUMENTS}" @ONLY)
+        file(CONFIGURE OUTPUT ${OUT}.c CONTENT "__asm__(\".section .custom_section.bevara.arguments,\\\"\\\",@\\n.incbin \\\"${OUT}.json\\\"\\n\");\n" @ONLY)
+        set_source_files_properties(${OUT}.c PROPERTIES OBJECT_DEPENDS ${OUT}.json)
+        target_sources(${TARGET} PRIVATE ${OUT}.c)
+endfunction()
+
 macro(add_filter FILTERNAME ENTRYFILES LINKFILES ENTRY_FN DEFINITIONS INCLUDES LINK_FLAGS VERSION)
         list(APPEND WASM_FILES ${CMAKE_BINARY_DIR}/${FILTERNAME}.wasm)
 
@@ -25,5 +46,6 @@ macro(add_filter FILTERNAME ENTRYFILES LINKFILES ENTRY_FN DEFINITIONS INCLUDES L
         target_compile_definitions(${FILTERNAME}_${VERSION} PRIVATE ${DEFINITIONS})
         target_include_directories(${FILTERNAME}_${VERSION} PRIVATE ${INCLUDES})
         file(READ ${CMAKE_CURRENT_SOURCE_DIR}/${FILTERNAME}.json FILTER_JSON_DESC)
+        embed_arguments(${FILTERNAME}_${VERSION} ${CMAKE_CURRENT_SOURCE_DIR}/${FILTERNAME}.json)
         list(APPEND FILTERS_JSON_DESC "\"${FILTERNAME}_${VERSION}.wasm\":${FILTER_JSON_DESC}")
 endmacro()

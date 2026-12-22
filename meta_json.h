@@ -5,7 +5,8 @@
  *
  *    { "common": { "make": ..., "date": ... },     the same names in every filter
  *      "<standard>": { ... },                      the fields of the file, as its standard names them
- *      "blobs": [ { "name": ..., "size": ... } ] } what is too large to be in the answer
+ *      "blobs": [ { "name": ..., "size": ... } ],  what is too large to be in the answer
+ *      "contents": { ... } }                       what the file holds, see json_contents()
  *
  *  A growing text buffer, and the escaping JSON asks for. Nothing here depends
  *  on GPAC, so what uses it builds natively too. An allocation failure marks
@@ -155,6 +156,37 @@ static inline void json_blob(JSONText *blobs, const char *name, size_t size)
 	json_key(blobs, "size");
 	json_number(blobs, (double)size);
 	json_put(blobs, "}");
+}
+
+/* The start of the member "contents": what the file holds, for contents() in
+ * the page.
+ *
+ *    "contents": { "kind": "frame", "count": 120,   how many, and of what kind
+ *                  "item": 3, "main": 1,            the one that leaves with this text, and
+ *                                                   the one shown when none is asked for
+ *                  "width": 512, "height": 512,     what all of them have in common
+ *                  "list": [ { "name": "iv" }, ... ],   what is particular to each, in order
+ *                  "shown": { "width": ... } }      what is known of "item" only
+ *
+ * Items are counted from 1. item is 0 when the one asked for is not in the
+ * file: the text then leaves without a picture, and the page can tell why.
+ * count is 0, and left out, when finding it out would cost too much. The
+ * caller adds the members it has, and closes the object. */
+static inline void json_contents(JSONText *j, const char *kind, unsigned int count, unsigned int item, unsigned int main)
+{
+	json_key(j, "contents");
+	json_put(j, "{");
+	json_key(j, "kind");
+	json_string(j, kind, strlen(kind), 0);
+	if (count)
+	{
+		json_key(j, "count");
+		json_number(j, count);
+	}
+	json_key(j, "item");
+	json_number(j, item);
+	json_key(j, "main");
+	json_number(j, main);
 }
 
 /* Whether s is made of the characters of set only: strspn(), which the minimal

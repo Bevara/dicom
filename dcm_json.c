@@ -546,7 +546,17 @@ char *dcm_metadata(const DCMImage *im)
 		json_bytes(&all, w->blobs.text, w->blobs.len);
 		json_put(&all, "]");
 	}
-	json_put(&all, "}");
+	json_contents(&all, "frame", im->present, im->item, 1);
+	json_key(&all, "width");
+	json_number(&all, im->columns);
+	json_key(&all, "height");
+	json_number(&all, im->rows);
+	if (im->frame_time > 0 && im->present > 1)
+	{
+		json_key(&all, "duration");
+		json_number(&all, im->frame_time / 1000);
+	}
+	json_put(&all, "}}");
 	if (w->out.failed || w->blobs.failed || all.failed)
 		json_free(&all);
 	json_free(&w->out);

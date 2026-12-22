@@ -3,8 +3,8 @@
  *
  *  This file is part of GPAC / DICOM demultiplexer filter.
  *
- *  Takes a whole DICOM file and outputs its first frame. A compressed frame
- *  leaves as it is stored, for the decoder of its transfer syntax: JPEG
+ *  Takes a whole DICOM file and outputs one frame: the first, or the one the
+ *  argument "item" names. A compressed frame leaves as it is stored, for the decoder of its transfer syntax: JPEG
  *  (baseline, extended 12-bit, lossless), JPEG-LS, JPEG 2000 and HTJ2K. A
  *  native or RLE frame is read here: colour leaves as RGB, grey as 16-bit
  *  grey with what it takes to display it - Bits Stored, Pixel
@@ -13,8 +13,9 @@
  *  grey frame carries the same properties, and asks its decoder for 16-bit
  *  grey by declaring that pixel format.
  *
- *  The attributes of the file - patient, study, device - go to the page as a
- *  JSON text, the property "Metadata" of the output pid.
+ *  The attributes of the file - patient, study, device - and the number of its
+ *  frames go to the page as a JSON text, the property "Metadata" of the output
+ *  pid.
  *
  *  The file layout is read in dcm_parse.c, and turned into JSON in
  *  dcm_json.c, which see nothing of GPAC.
@@ -40,6 +41,9 @@
 
 typedef struct
 {
+	/* the argument: the frame to output, from 1; 0 for the default, the first */
+	u32 item;
+
 	GF_FilterPid *ipid, *opid;
 	Bool done;
 } GF_DCMDmxCtx;
@@ -97,7 +101,7 @@ static GF_Err dcmdmx_process(GF_Filter *filter)
 	u32 size, out_size, codec_id = GF_CODECID_RAW, pixfmt, stride;
 	DCMImage im;
 	char *metadata;
-	int res, grey;
+	int res, grey, missing;
 
 	if (ctx->done)
 		return GF_EOS;
@@ -121,8 +125,15 @@ static GF_Err dcmdmx_process(GF_Filter *filter)
 	}
 
 	ctx->done = GF_TRUE;
-	res = dcm_parse(data, size, &im);
-	if (res)
+	res = dcm_parse(data, size, ctx->item, &im);
+	/* a frame that is not there: the output pid tells the page what the file
+	 * holds, and ends without a packet */
+	missing = res == DCM_ERR_ITEM;
+	if (missing)
+	{
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[DCMDmx] %s\n", im.message));
+	}
+	else if (res)
 	{
 		GF_LOG(GF_LOG_ERROR, GF_LOG_CONTAINER, ("[DCMDmx] %s%s%s\n",
 			res == DCM_ERR_UNSUPPORTED ? "Unsupported DICOM image" : res == DCM_ERR_MEMORY ? "Out of memory" : "Not a valid DICOM image",
@@ -133,7 +144,7 @@ static GF_Err dcmdmx_process(GF_Filter *filter)
 		gf_filter_setup_failure(filter, res == DCM_ERR_UNSUPPORTED ? GF_NOT_SUPPORTED : GF_NON_COMPLIANT_BITSTREAM);
 		return GF_NON_COMPLIANT_BITSTREAM;
 	}
-	if (im.frames > 1)
+	if (im.frames > 1 && !ctx->item)
 		GF_LOG(GF_LOG_WARNING, GF_LOG_CONTAINER, ("[DCMDmx] %u frames, the first one is shown\n", im.frames));
 
 	grey = dcm_is_grey(&im);
@@ -174,6 +185,13 @@ static GF_Err dcmdmx_process(GF_Filter *filter)
 	{
 		gf_filter_pid_set_property_str(ctx->opid, "Metadata", &PROP_STRING(metadata));
 		free(metadata);
+	}
+	if (missing)
+	{
+		dcm_free(&im);
+		gf_filter_pid_drop_packet(ctx->ipid);
+		gf_filter_pid_set_eos(ctx->opid);
+		return GF_EOS;
 	}
 
 	out_size = (codec_id == GF_CODECID_RAW) ? stride * im.rows : (u32)im.frame_size;
@@ -233,11 +251,18 @@ static const GF_FilterCapability DCMDmxCaps[] =
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_J2K),
 };
 
+#define OFFS(_n) #_n, offsetof(GF_DCMDmxCtx, _n)
+static const GF_FilterArgs DCMDmxArgs[] =
+	{
+		{OFFS(item), "frame to output, from 1; 0 outputs the first one", GF_PROP_UINT, "0", NULL, 0},
+		{0}};
+
 GF_FilterRegister DCMDmxRegister = {
 	.name = "dcmdmx",
 	GF_FS_SET_DESCRIPTION("DICOM demultiplexer")
-		GF_FS_SET_HELP("This filter reads DICOM files (.dcm) and outputs their first frame: native and RLE pixels decoded, JPEG, JPEG-LS, JPEG 2000 and HTJ2K ones as they are stored, for their decoder. Grey frames leave as 16-bit grey with the rescale and window of the file, for a windowing filter.")
+		GF_FS_SET_HELP("This filter reads DICOM files (.dcm) and outputs one frame, the first unless item says otherwise: native and RLE pixels decoded, JPEG, JPEG-LS, JPEG 2000 and HTJ2K ones as they are stored, for their decoder. Grey frames leave as 16-bit grey with the rescale and window of the file, for a windowing filter.")
 			.private_size = sizeof(GF_DCMDmxCtx),
+	.args = DCMDmxArgs,
 	SETCAPS(DCMDmxCaps),
 	.configure_pid = dcmdmx_configure_pid,
 	.process = dcmdmx_process,

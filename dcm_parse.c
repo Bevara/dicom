@@ -259,78 +259,210 @@ static int inflate_rest(DCMImage *im, DCMReader *r)
 
 /* ---- encapsulated pixel data ---- */
 
-/* The fragments of the first frame (PS3.5 A.4): after the Basic Offset
- * Table, each frame is one fragment or several. With a single frame, all of
- * them; otherwise those before the second offset of the table or, without
- * a table, up to the end of image marker that closes JPEG, JPEG-LS and
- * JPEG 2000 codestreams alike. RLE frames are always a single fragment. */
-static int first_frame(DCMImage *im, DCMReader *r)
+/* The Extended Offset Table and its lengths (PS3.3 C.7.6.3.1.8): 64-bit
+ * values, for pixel data over 4 GB. NULL without one. */
+typedef struct
+{
+	const unsigned char *offsets, *lengths;
+	size_t offsets_count, lengths_count;
+} ExtendedTable;
+
+/* Entry k of a table of 64-bit values; what does not fit in memory is not in
+ * this file either. */
+static size_t table_u64(const unsigned char *table, size_t k)
+{
+	return dcm_u32(table + 8 * k + 4, 0) ? (size_t)-1 : dcm_u32(table + 8 * k, 0);
+}
+
+/* The next fragment, whose value is at e->value: 0 at the end of the
+ * sequence, -1 if there is something else in its place. */
+static int next_fragment(DCMReader *r, DCMElement *e)
+{
+	if (!dcm_next_element(r, e))
+		return 0;
+	if (e->group == 0xFFFE && e->element == 0xE0DD)
+		return 0;
+	if (e->group != 0xFFFE || e->element != 0xE000 || e->length == DCM_UNDEFINED)
+		return -1;
+	r->pos += e->length;
+	return 1;
+}
+
+/* Whether a fragment starts at this offset of a table. */
+static int fragment_at(const DCMReader *r, size_t start, size_t offset)
+{
+	DCMReader at = *r;
+	DCMElement e;
+	if (offset >= r->size - start)
+		return 0;
+	at.pos = start + offset;
+	return next_fragment(&at, &e) > 0;
+}
+
+/* Whether a fragment closes its frame: JPEG, JPEG-LS and JPEG 2000
+ * codestreams alike end with an end of image marker, possibly followed by
+ * the pad byte of an odd length. The marker may be cut in two by a fragment:
+ * end has the last two bytes before the padding, then the last one of all,
+ * and is to be zeroed at the start of a frame. */
+static int ends_frame(unsigned char end[3], const unsigned char *fragment, size_t length)
+{
+	size_t n = length;
+	while (n > 0 && fragment[n - 1] == 0)
+		n--;
+	if (n > 0)
+	{
+		end[0] = n > 1 ? fragment[n - 2] : end[2];
+		end[1] = fragment[n - 1];
+	}
+	if (length)
+		end[2] = fragment[length - 1];
+	return end[0] == 0xFF && end[1] == 0xD9;
+}
+
+/* The fragments of a frame (PS3.5 A.4), number k from 0: after the Basic
+ * Offset Table, each frame is one fragment or several. With a single frame,
+ * all of them. Otherwise a frame starts and stops where a table says, the
+ * Extended one or the Basic one; without a table, or with one that does not
+ * lead to a fragment, frames are counted: one fragment each if there are as
+ * many of both, up to the marker that closes the codestream if not. RLE
+ * frames are always a single fragment. */
+static int encapsulated_frame(DCMImage *im, DCMReader *r, const ExtendedTable *table, unsigned int k)
 {
 	DCMElement e;
-	size_t start, total = 0, limit = (size_t)-1;
+	DCMReader at;
+	size_t start, total = 0, end = 0, limit = (size_t)-1, first = 0, fragments = 0, exact = 0;
+	const unsigned char *bot;
 	unsigned char *joined;
-	unsigned int bot_entries = 0;
-	size_t bot_pos = 0;
+	size_t bot_entries;
+	unsigned char tail[3] = {0, 0, 0};
+	int found = 0, res, single = im->coding == DCM_RLE, by_marker = im->frames > 1;
 
 	/* the Basic Offset Table */
 	if (!dcm_next_element(r, &e) || e.group != 0xFFFE || e.element != 0xE000 || e.length == DCM_UNDEFINED)
 		return DCM_ERR_FORMAT;
-	bot_pos = e.value;
+	bot = r->data + e.value;
 	bot_entries = e.length / 4;
 	r->pos += e.length;
 	start = r->pos;
-	if (im->frames > 1 && bot_entries > 1)
-		limit = dcm_u32(r->data + bot_pos + 4, 0);
 
-	joined = (unsigned char *)malloc(r->size - r->pos);
-	if (!joined)
-		return DCM_ERR_MEMORY;
-	while (dcm_next_element(r, &e))
+	/* no frame is without a fragment */
+	im->present = 1;
+	if (im->frames > 1)
 	{
-		size_t offset = e.value - 8 - start;
-		if (e.group == 0xFFFE && e.element == 0xE0DD)
-			break;
-		if (e.group != 0xFFFE || e.element != 0xE000 || e.length == DCM_UNDEFINED)
+		for (at = *r; next_fragment(&at, &e) > 0;)
+			fragments++;
+		im->present = fragments < im->frames ? (unsigned int)fragments : im->frames;
+	}
+	if (k >= im->frames || (k && k >= im->present))
+		return DCM_ERR_ITEM;
+
+	if (k == 0)
+	{
+		if (im->frames > 1 && bot_entries > 1)
 		{
-			free(joined);
-			return DCM_ERR_FORMAT;
-		}
-		if (offset >= limit)
-			break;
-		memcpy(joined + total, r->data + e.value, e.length);
-		total += e.length;
-		r->pos += e.length;
-		if (im->coding == DCM_RLE)
-			break;
-		if (im->frames > 1 && bot_entries <= 1)
-		{
-			/* end of image, possibly followed by the pad byte of an odd length */
-			size_t n = total;
-			while (n > 0 && joined[n - 1] == 0)
-				n--;
-			if (n >= 2 && joined[n - 2] == 0xFF && joined[n - 1] == 0xD9)
-				break;
+			limit = dcm_u32(bot + 4, 0);
+			by_marker = 0;
 		}
 	}
-	if (!total)
+	else
 	{
-		free(joined);
-		return DCM_ERR_FORMAT;
+		if (table->offsets_count > k)
+		{
+			first = table_u64(table->offsets, k);
+			if (table->offsets_count > k + 1)
+				limit = table_u64(table->offsets, k + 1);
+			if (table->lengths_count > k)
+				exact = table_u64(table->lengths, k);
+			found = 1;
+		}
+		else if (bot_entries > k)
+		{
+			first = dcm_u32(bot + 4 * k, 0);
+			if (bot_entries > k + 1)
+				limit = dcm_u32(bot + 4 * (k + 1), 0);
+			found = 1;
+		}
+		if (found)
+		{
+			/* both ends are to be where a fragment starts */
+			if (limit > first && fragment_at(r, start, first) && (limit == (size_t)-1 || fragment_at(r, start, limit)))
+				by_marker = 0;
+			else
+			{
+				found = 0;
+				first = exact = 0;
+				limit = (size_t)-1;
+			}
+		}
+		if (!found)
+		{
+			unsigned int frame = 0;
+			at = *r;
+			if (fragments == im->frames)
+				single = 1;
+			while (frame < k && next_fragment(&at, &e) > 0)
+				if (single || ends_frame(tail, r->data + e.value, e.length))
+				{
+					memset(tail, 0, sizeof(tail));
+					frame++;
+					first = at.pos - start;
+				}
+			if (frame < k)
+				return DCM_ERR_ITEM;
+		}
+	}
+
+	/* how far it goes, then its bytes */
+	at = *r;
+	at.pos = start + first;
+	while ((res = next_fragment(&at, &e)))
+	{
+		if (res < 0)
+			return DCM_ERR_FORMAT;
+		if (e.value - 8 - start >= limit)
+			break;
+		total += e.length;
+		end = at.pos;
+		if (single || (by_marker && ends_frame(tail, r->data + e.value, e.length)))
+			break;
+	}
+	if (!total)
+		return k ? DCM_ERR_ITEM : DCM_ERR_FORMAT;
+	joined = (unsigned char *)malloc(total);
+	if (!joined)
+		return DCM_ERR_MEMORY;
+	total = 0;
+	at.pos = start + first;
+	while (at.pos < end && next_fragment(&at, &e) > 0)
+	{
+		memcpy(joined + total, r->data + e.value, e.length);
+		total += e.length;
 	}
 	im->owned[1] = joined;
 	im->frame = joined;
-	im->frame_size = total;
+	im->frame_size = exact && exact < total ? exact : total;
 	return DCM_OK;
+}
+
+/* the bytes of a native frame */
+static size_t native_size(const DCMImage *im)
+{
+	size_t bytes = (size_t)im->rows * im->columns * im->samples * (im->bits_allocated / 8);
+	/* YBR_FULL_422 stores two luma samples and one pair of chroma per two pixels */
+	return strcmp(im->photometric, "YBR_FULL_422") ? bytes : bytes * 2 / 3;
 }
 
 /* ---- the data set ---- */
 
-int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
+int dcm_parse(const unsigned char *data, size_t size, unsigned int item, DCMImage *im)
 {
 	DCMReader r;
 	DCMElement e;
-	int res, deflated = 0, have_ts = 0;
+	ExtendedTable table;
+	unsigned int k = item ? item - 1 : 0;
+	int res, deflated = 0, have_ts = 0, missing = 0;
 
+	memset(&table, 0, sizeof(table));
 	memset(im, 0, sizeof(*im));
 	im->samples = 1;
 	im->frames = 1;
@@ -405,8 +537,9 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 			{
 				if (im->coding == DCM_NATIVE)
 					return DCM_ERR_FORMAT;
-				res = first_frame(im, &r);
-				if (res)
+				res = encapsulated_frame(im, &r, &table, k);
+				missing = res == DCM_ERR_ITEM;
+				if (res && !missing)
 				{
 					if (!im->message[0])
 						snprintf(im->message, sizeof(im->message), "broken encapsulated pixel data");
@@ -421,6 +554,25 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 				im->frame_size = e.length;
 			}
 			break;
+		}
+		if (e.group == 0x7FE0 && e.length != DCM_UNDEFINED)
+		{
+			if (e.element == 0x0001)
+			{
+				table.offsets = v;
+				table.offsets_count = e.length / 8;
+			}
+			else if (e.element == 0x0002)
+			{
+				table.lengths = v;
+				table.lengths_count = e.length / 8;
+			}
+		}
+		if (e.group == 0x0018 && e.element == 0x1063)
+		{
+			double d;
+			if (first_number(v, e.length, &d) && d > 0)
+				im->frame_time = d;
 		}
 		if (e.length == DCM_UNDEFINED)
 		{
@@ -476,7 +628,7 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 			if (im->lut_first[res] >= 32768)
 				im->lut_first[res] -= 65536;
 
-	if (!im->frame)
+	if (!im->frame && !missing)
 	{
 		snprintf(im->message, sizeof(im->message), "no pixel data");
 		return DCM_ERR_FORMAT;
@@ -525,6 +677,29 @@ int dcm_parse(const unsigned char *data, size_t size, DCMImage *im)
 			return DCM_ERR_UNSUPPORTED;
 		}
 	}
+	if (im->coding == DCM_NATIVE)
+	{
+		/* one frame after another, without padding between them */
+		size_t bytes = native_size(im);
+		im->present = im->frames;
+		if (im->frames > 1 && im->frame_size / bytes < im->frames)
+			im->present = im->frame_size >= bytes ? (unsigned int)(im->frame_size / bytes) : 1;
+		if (k >= im->present)
+			missing = 1;
+		else if (k)
+		{
+			im->frame += k * bytes;
+			im->frame_size = bytes;
+		}
+	}
+	if (missing)
+	{
+		im->frame = NULL;
+		im->frame_size = 0;
+		snprintf(im->message, sizeof(im->message), "there is no frame %u, the file has %u", item, im->present);
+		return DCM_ERR_ITEM;
+	}
+	im->item = k + 1;
 	return DCM_OK;
 }
 
@@ -609,7 +784,6 @@ static unsigned int native_value(const unsigned char *frame, size_t index, unsig
 /* the native frame, or the decoded RLE one, and how to read it */
 static const unsigned char *frame_bytes(const DCMImage *im, unsigned char **owned, int *big, int *planar)
 {
-	size_t need = (size_t)im->rows * im->columns * im->samples * (im->bits_allocated / 8);
 	*owned = NULL;
 	*big = im->big_endian;
 	*planar = im->planar;
@@ -622,10 +796,7 @@ static const unsigned char *frame_bytes(const DCMImage *im, unsigned char **owne
 	}
 	if (im->coding != DCM_NATIVE)
 		return NULL;
-	/* YBR_FULL_422 stores two luma samples and one pair of chroma per two pixels */
-	if (!strcmp(im->photometric, "YBR_FULL_422"))
-		need = need * 2 / 3;
-	return im->frame_size >= need ? im->frame : NULL;
+	return im->frame_size >= native_size(im) ? im->frame : NULL;
 }
 
 int dcm_grey16(const DCMImage *im, unsigned short *out)
